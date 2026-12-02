@@ -24,6 +24,10 @@ machine_failure_predictor/
     └── machine_failure_model.pkl  # created by training; app can create it if missing
 ```
 
+The dashboard creates `maintenance_reminders.sqlite3` in the project folder
+when the dashboard is first opened. Keep this file to retain reminders across
+app restarts; it is separate from the machine-learning model.
+
 ## Run locally on Windows
 
 1. Open Visual Studio Code, choose **File → Open Folder**, and open the
@@ -100,6 +104,8 @@ unbounded newest releases, but cannot override a device security policy.
   and status-specific maintenance recommendations.
 - Temperature, vibration, pressure, fleet-health, and risk-gauge Plotly charts.
 - Buttons for generating fresh synthetic sample readings and resetting the demo.
+- Dashboard maintenance reminders with persistent SQLite storage, editable service
+  dates, and approaching (within 7 days) or overdue notifications.
 
 Status rules and generated labels are for illustrating a machine-learning workflow
 only. This prototype must not be used to make real maintenance or safety decisions.

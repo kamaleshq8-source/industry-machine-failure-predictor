@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -26,6 +31,8 @@ STATUS_COPY = {
     "Warning": "Inspection recommended soon.",
     "Critical": "Immediate maintenance attention recommended.",
 }
+REMINDER_DB_PATH = Path(__file__).resolve().parent / "maintenance_reminders.sqlite3"
+REMINDER_WINDOW_DAYS = 7
 
 
 def inject_styles() -> None:
@@ -264,6 +271,220 @@ def render_dashboard(model) -> None:
         margin=dict(l=20, r=20, t=55, b=15),
     )
     st.plotly_chart(gauge, use_container_width=True)
+    render_maintenance_reminders(fleet)
+
+
+def initialize_reminder_database() -> None:
+    """Create the local persistent reminder store when it is first needed."""
+    with closing(sqlite3.connect(REMINDER_DB_PATH)) as connection:
+        with connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS maintenance_reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    machine_id TEXT NOT NULL,
+                    last_service_date TEXT NOT NULL,
+                    next_service_date TEXT NOT NULL
+                )
+                """
+            )
+
+
+def load_maintenance_reminders() -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(REMINDER_DB_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """
+            SELECT id, machine_id, last_service_date, next_service_date
+            FROM maintenance_reminders
+            ORDER BY next_service_date, machine_id
+            """
+        ).fetchall()
+
+
+def save_maintenance_reminder(
+    machine_id: str, last_service_date: date, next_service_date: date
+) -> None:
+    with closing(sqlite3.connect(REMINDER_DB_PATH)) as connection:
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO maintenance_reminders
+                    (machine_id, last_service_date, next_service_date)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    machine_id,
+                    last_service_date.isoformat(),
+                    next_service_date.isoformat(),
+                ),
+            )
+
+
+def update_maintenance_reminder(
+    reminder_id: int,
+    machine_id: str,
+    last_service_date: date,
+    next_service_date: date,
+) -> None:
+    with closing(sqlite3.connect(REMINDER_DB_PATH)) as connection:
+        with connection:
+            connection.execute(
+                """
+                UPDATE maintenance_reminders
+                SET machine_id = ?, last_service_date = ?, next_service_date = ?
+                WHERE id = ?
+                """,
+                (
+                    machine_id,
+                    last_service_date.isoformat(),
+                    next_service_date.isoformat(),
+                    reminder_id,
+                ),
+            )
+
+
+def delete_maintenance_reminder(reminder_id: int) -> None:
+    with closing(sqlite3.connect(REMINDER_DB_PATH)) as connection:
+        with connection:
+            connection.execute(
+                "DELETE FROM maintenance_reminders WHERE id = ?", (reminder_id,)
+            )
+
+
+def days_until_service(next_service_date: str) -> int:
+    return (date.fromisoformat(next_service_date) - date.today()).days
+
+
+def render_maintenance_reminders(fleet: pd.DataFrame) -> None:
+    st.divider()
+    st.subheader("Maintenance Reminder")
+    st.markdown(
+        '<p class="section-note">Track planned service dates for machines in the '
+        'current fleet. Reminders are saved locally and remain after app restarts.</p>',
+        unsafe_allow_html=True,
+    )
+    try:
+        initialize_reminder_database()
+        reminders = load_maintenance_reminders()
+    except sqlite3.Error as error:
+        st.error(f"Could not access the maintenance reminder database: {error}")
+        return
+
+    machine_ids = fleet["machine_id"].astype(str).tolist()
+    with st.expander("Add a maintenance reminder", expanded=not reminders):
+        with st.form("add_maintenance_reminder"):
+            machine_id = st.selectbox("Machine", machine_ids, key="new_reminder_machine")
+            last_service = st.date_input(
+                "Last service date",
+                value=date.today(),
+                key="new_reminder_last_service",
+            )
+            next_service = st.date_input(
+                "Next service date",
+                value=date.today() + timedelta(days=30),
+                key="new_reminder_next_service",
+            )
+            submitted = st.form_submit_button("Save reminder", type="primary")
+
+        if submitted:
+            if next_service <= last_service:
+                st.error("The next service date must be after the last service date.")
+            else:
+                try:
+                    save_maintenance_reminder(machine_id, last_service, next_service)
+                    st.success("Maintenance reminder saved.")
+                    st.rerun()
+                except sqlite3.Error as error:
+                    st.error(f"Could not save this maintenance reminder: {error}")
+
+    if not reminders:
+        st.info("No maintenance reminders yet. Add one above to get started.")
+        return
+
+    st.markdown("#### Upcoming and overdue service")
+    for reminder in reminders:
+        remaining = days_until_service(reminder["next_service_date"])
+        if remaining < 0:
+            st.error(
+                f"**{reminder['machine_id']} — OVERDUE** · "
+                f"Next service was {abs(remaining)} day(s) ago "
+                f"({reminder['next_service_date']})."
+            )
+        elif remaining <= REMINDER_WINDOW_DAYS:
+            st.warning(
+                f"**{reminder['machine_id']} — Maintenance approaching** · "
+                f"{remaining} day(s) remaining "
+                f"(next service: {reminder['next_service_date']})."
+            )
+
+        st.markdown(
+            f"- **Machine:** {reminder['machine_id']} · "
+            f"**Last service:** {reminder['last_service_date']} · "
+            f"**Next service:** {reminder['next_service_date']} · "
+            f"**Days remaining:** {remaining}"
+        )
+
+    reminder_options = {
+        f"{item['machine_id']} · next service {item['next_service_date']} "
+        f"(#{item['id']})": item
+        for item in reminders
+    }
+    selected_label = st.selectbox(
+        "Choose a reminder to edit or delete",
+        list(reminder_options),
+        key="selected_reminder",
+    )
+    selected_reminder = reminder_options[selected_label]
+    with st.form("edit_maintenance_reminder"):
+        edit_machine = st.selectbox(
+            "Machine",
+            machine_ids,
+            index=(
+                machine_ids.index(selected_reminder["machine_id"])
+                if selected_reminder["machine_id"] in machine_ids
+                else 0
+            ),
+            key="edit_reminder_machine",
+        )
+        edit_last_service = st.date_input(
+            "Last service date",
+            value=date.fromisoformat(selected_reminder["last_service_date"]),
+            key=f"edit_last_service_{selected_reminder['id']}",
+        )
+        edit_next_service = st.date_input(
+            "Next service date",
+            value=date.fromisoformat(selected_reminder["next_service_date"]),
+            key=f"edit_next_service_{selected_reminder['id']}",
+        )
+        edit_col, delete_col = st.columns(2)
+        with edit_col:
+            update_submitted = st.form_submit_button("Update reminder")
+        with delete_col:
+            delete_submitted = st.form_submit_button("Delete reminder")
+
+    if update_submitted:
+        if edit_next_service <= edit_last_service:
+            st.error("The next service date must be after the last service date.")
+        else:
+            try:
+                update_maintenance_reminder(
+                    int(selected_reminder["id"]),
+                    edit_machine,
+                    edit_last_service,
+                    edit_next_service,
+                )
+                st.success("Maintenance reminder updated.")
+                st.rerun()
+            except sqlite3.Error as error:
+                st.error(f"Could not update this maintenance reminder: {error}")
+    if delete_submitted:
+        try:
+            delete_maintenance_reminder(int(selected_reminder["id"]))
+            st.success("Maintenance reminder deleted.")
+            st.rerun()
+        except sqlite3.Error as error:
+            st.error(f"Could not delete this maintenance reminder: {error}")
 
 
 def render_prediction_page(model) -> None:
